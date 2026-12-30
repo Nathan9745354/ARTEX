@@ -1,0 +1,33 @@
+# Run the control plane built from this checkout instead of the published image.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.fork.yml up -d --build
+#
+# Only the three services that run the artex binary change. The sandbox and
+# gateway images are unchanged upstream images.
+services:
+  artex:
+    build:
+      context: .
+      dockerfile: Dockerfile.source
+    image: artex-fork:local
+    pull_policy: never
+  docker-socket-proxy:
+    image: artex-fork:local
+    pull_policy: never
+    depends_on:
+      artex-build:
+        condition: service_completed_successfully
+  artex-perms:
+    image: artex-fork:local
+    pull_policy: never
+    depends_on:
+      artex-build:
+        condition: service_completed_successfully
+  # Builds the image before the helper services that share it start.
+  artex-build:
+    build:
+      context: .
+      dockerfile: Dockerfile.source
+    image: artex-fork:local
+    entrypoint: ["/bin/true"]
+    restart: "no"

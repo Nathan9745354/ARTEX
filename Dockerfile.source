@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1
+#
+# Build the control-plane image entirely from this checkout: front end, Go
+# binary and runtime layer. Unlike Dockerfile, nothing has to be compiled on the
+# host first, so a fork with local changes can be built and run with one command:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.fork.yml up -d --build
+#
+# The runtime stage is kept identical to Dockerfile.
+
+FROM node:22-bookworm-slim AS web
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build:static
+
+FROM golang:1.27-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+COPY --from=web /src/web/out ./server/webui/dist
+ARG ARTEX_BUILD_VERSION=0.3.44-fork
+RUN CGO_ENABLED=0 go build -tags embedui \
+      -ldflags "-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}" \
+      -o /out/artex ./cmd/artex
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl tzdata \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV TZ=Asia/Shanghai
+COPY --from=build /out/artex /app/artex
+COPY start.sh /app/start.sh
+RUN chmod +x /app/artex /app/start.sh
+COPY skills/ /app/skills/
+RUN mkdir -p /app/data && chown -R 1000:1000 /app
+VOLUME ["/app/data"]
+EXPOSE 8787 8788
+ENTRYPOINT ["/app/start.sh"]
+CMD ["-addr", ":8787", "-proxy", ":8788"]
