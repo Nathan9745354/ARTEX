@@ -1108,6 +1108,8 @@ ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT
 ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS proxy_mode TEXT NOT NULL DEFAULT 'inherit';
 ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS proxy_pool_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS proxy_url TEXT NOT NULL DEFAULT '';
+-- Repeat runs: the occurrence (window start) for which finished bound tasks were last re-created.
+ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS last_spawn_key TEXT NOT NULL DEFAULT '';
 DROP TRIGGER IF EXISTS trg_task_schedules_upd ON task_schedules;
 CREATE TRIGGER trg_task_schedules_upd BEFORE UPDATE ON task_schedules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();

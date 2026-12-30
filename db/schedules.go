@@ -34,6 +34,9 @@ type TaskSchedule struct {
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
 	TaskIDs          []int64    `json:"task_ids"`
+	// LastSpawnKey is the occurrence for which finished bound tasks were last
+	// re-created as fresh tasks (see Scheduler.spawnRepeatTasksAt).
+	LastSpawnKey string `json:"last_spawn_key,omitempty"`
 }
 
 type TaskScheduleInput struct {
@@ -57,7 +60,7 @@ const scheduleCols = `id,name,remark,enabled,timezone_mode,schedule_type,
 COALESCE(to_char(run_date,'YYYY-MM-DD'),''),weekdays,to_char(start_time,'HH24:MI:SS'),
 COALESCE(to_char(end_date,'YYYY-MM-DD'),''),
 COALESCE(to_char(end_time,'HH24:MI:SS'),''),start_immediately,proxy_mode,proxy_pool_id,proxy_url,status,last_window_key,
-last_transition_at,last_error,created_at,updated_at`
+last_transition_at,last_error,created_at,updated_at,last_spawn_key`
 
 func marshalWeekdays(days []int) string {
 	if len(days) == 0 {
@@ -74,7 +77,7 @@ func scanSchedule(sc interface{ Scan(...any) error }) (*TaskSchedule, error) {
 		&s.RunDate, &rawDays, &s.StartTime, &s.EndDate, &s.EndTime, &s.StartImmediately,
 		&s.ProxyMode, &s.ProxyPoolID, &s.ProxyURL,
 		&s.Status, &s.LastWindowKey, &s.LastTransitionAt, &s.LastError,
-		&s.CreatedAt, &s.UpdatedAt); err != nil {
+		&s.CreatedAt, &s.UpdatedAt, &s.LastSpawnKey); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(rawDays), &s.Weekdays)
@@ -413,6 +416,35 @@ func (d *DB) scheduleTaskIDs(id int64) ([]int64, error) {
 func (d *DB) TouchTaskSchedule(id int64, status, windowKey, lastError string) error {
 	_, err := d.Exec(`UPDATE task_schedules SET status=$2,last_window_key=$3,last_transition_at=now(),last_error=$4 WHERE id=$1`, id, status, windowKey, lastError)
 	return err
+}
+
+// ClaimTaskScheduleSpawn records key as the occurrence handled for repeat runs.
+// It reports true only for the caller that changed the stored key, so one
+// occurrence re-creates its tasks at most once.
+func (d *DB) ClaimTaskScheduleSpawn(id int64, key string) (bool, error) {
+	res, err := d.Exec(`UPDATE task_schedules SET last_spawn_key=$2 WHERE id=$1 AND last_spawn_key<>$2`, id, key)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// ReplaceTaskScheduleTask moves a schedule's binding from a finished task to
+// the fresh task created in its place.
+func (d *DB) ReplaceTaskScheduleTask(scheduleID, oldTaskID, newTaskID int64) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM task_schedule_tasks WHERE schedule_id=$1 AND task_id=$2`, scheduleID, oldTaskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO task_schedule_tasks(schedule_id,task_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, scheduleID, newTaskID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (d *DB) MarkTaskScheduleManual(id int64) error {

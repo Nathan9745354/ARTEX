@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -225,11 +226,125 @@ func (s *Server) proxyResumeInsideSchedule(taskID string, now time.Time) (bool, 
 	return open, nil
 }
 
+// repeatOccurrence returns the start of the latest occurrence of a weekly plan
+// at or before now, and whether now is still inside that occurrence's window.
+// A plan with no end time stays inside its window until the next occurrence.
+func repeatOccurrence(s *db.TaskSchedule, now time.Time) (start time.Time, inWindow, ok bool) {
+	if s.ScheduleType != "weekly" {
+		return time.Time{}, false, false
+	}
+	loc := scheduleLocation(s.TimezoneMode)
+	now = now.In(loc)
+	days := map[int]bool{}
+	for _, d := range s.Weekdays {
+		days[d] = true
+	}
+	for offset := 0; offset >= -7; offset-- {
+		day := now.AddDate(0, 0, offset)
+		weekday := int(day.Weekday())
+		if weekday == 0 {
+			weekday = 7
+		}
+		if !days[weekday] {
+			continue
+		}
+		st, end := windowBounds(day, s, loc)
+		if now.Before(st) {
+			continue
+		}
+		return st, end == nil || now.Before(*end), true
+	}
+	return time.Time{}, false, false
+}
+
+// spawnRepeatTasksAt makes a weekly plan repeat. The calendar only resumes and
+// pauses its bound tasks, and a finished task cannot be resumed, so a plan
+// bound to a finished task would never run again. At the first tick of each
+// new occurrence, every bound task that has finished is re-created as a fresh
+// task with the same settings, started, and bound to the plan in place of the
+// finished one. Each occurrence is handled once: a task that is still running
+// when the occurrence starts is left alone until the next one.
+func (sc *Scheduler) spawnRepeatTasksAt(now time.Time) {
+	if sc.pg == nil || sc.s == nil || sc.s.m == nil {
+		return
+	}
+	items, err := sc.pg.ListTaskSchedules()
+	if err != nil {
+		return
+	}
+	for _, item := range items {
+		if !item.Enabled || len(item.TaskIDs) == 0 {
+			continue
+		}
+		start, inWindow, ok := repeatOccurrence(item, now)
+		if !ok {
+			continue
+		}
+		key := "spawn:" + start.Format("2006-01-02T15:04")
+		if item.LastSpawnKey == key {
+			continue
+		}
+		// The first occurrence seen for a plan is only recorded: the plan's own
+		// first run belongs to the calendar, and an upgrade must not start
+		// tasks in the middle of a day.
+		first := item.LastSpawnKey == ""
+		claimed, err := sc.pg.ClaimTaskScheduleSpawn(item.ID, key)
+		if err != nil || !claimed || first || !inWindow {
+			continue
+		}
+		for _, id := range item.TaskIDs {
+			old, found := sc.s.m.Task(strconv.FormatInt(id, 10))
+			if !found {
+				continue
+			}
+			state := old.lifecycleSnapshot()
+			if !db.IsTerminal(state.Status) {
+				continue
+			}
+			coverage := old.CoverageEnabled
+			fresh, cerr := sc.s.createTaskFromRequest(createTaskReq{
+				Name:                 state.Name,
+				CategoryID:           state.CategoryID,
+				Description:          old.Description,
+				Goal:                 old.Goal,
+				LLMProfileIDs:        append([]int64(nil), old.LLMProfileIDs...),
+				CompanyIDs:           append([]int64(nil), state.CompanyIDs...),
+				NoResultSeconds:      old.NoResultSeconds,
+				NoResultMinFindings:  old.NoResultMinFindings,
+				NoResultMinSeverity:  old.NoResultMinSeverity,
+				TimeoutSeconds:       old.TimeoutSeconds,
+				PlanHeartbeatSeconds: old.PlanHeartbeatSeconds,
+				ShareGlobalAssets:    state.ShareGlobalAssets,
+				CoverageEnabled:      &coverage,
+				Remark:               state.Remark,
+				WorkerCount:          state.WorkerCount,
+			})
+			if cerr != nil {
+				_ = sc.pg.RecordScheduleHistory(item.ID, id, "repeat", false, cerr.Msg)
+				continue
+			}
+			newID, perr := strconv.ParseInt(fresh.ID, 10, 64)
+			if perr != nil {
+				continue
+			}
+			message := fmt.Sprintf("任务 #%d 已结束，计划重复运行：新建任务 #%d", id, newID)
+			if err := sc.pg.ReplaceTaskScheduleTask(item.ID, id, newID); err != nil {
+				message += "；绑定更新失败: " + err.Error()
+			}
+			log.Printf("[schedule] 计划 #%d %s", item.ID, message)
+			_ = sc.pg.RecordScheduleHistory(item.ID, newID, "repeat", true, message)
+		}
+	}
+}
+
 func (sc *Scheduler) fireTaskSchedules() {
 	sc.fireTaskSchedulesAt(time.Now())
 }
 
 func (sc *Scheduler) fireTaskSchedulesAt(now time.Time) {
+	// Creating a task takes scheduleMu on its own admission path, so repeat
+	// runs are created before this tick takes the lock.
+	sc.spawnRepeatTasksAt(now)
 	sc.s.scheduleMu.Lock()
 	defer sc.s.scheduleMu.Unlock()
 	items, err := sc.pg.ListTaskSchedules()
