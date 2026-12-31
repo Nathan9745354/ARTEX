@@ -295,6 +295,7 @@ func (sc *Scheduler) spawnRepeatTasksAt(now time.Time) {
 		for _, id := range item.TaskIDs {
 			old, found := sc.s.m.Task(strconv.FormatInt(id, 10))
 			if !found {
+				sc.spawnRepeatFromArchive(item.ID, id)
 				continue
 			}
 			state := old.lifecycleSnapshot()
@@ -335,6 +336,42 @@ func (sc *Scheduler) spawnRepeatTasksAt(now time.Time) {
 			_ = sc.pg.RecordScheduleHistory(item.ID, newID, "repeat", true, message)
 		}
 	}
+}
+
+// spawnRepeatFromArchive handles a bound task that is no longer loaded. An
+// archived task keeps its name, description and goal in its archive record, so
+// the plan can still repeat from those (the other settings fall back to the
+// defaults). A deleted task leaves nothing to repeat: the plan then records why
+// this occurrence started nothing instead of passing in silence.
+func (sc *Scheduler) spawnRepeatFromArchive(scheduleID, id int64) {
+	archive, err := sc.pg.GetTaskArchiveByTask(id)
+	if err != nil || archive == nil || strings.TrimSpace(archive.TaskGoal+archive.TaskDescription) == "" {
+		message := fmt.Sprintf("任务 #%d 已删除，计划无法重复运行；请为计划重新绑定任务", id)
+		log.Printf("[schedule] 计划 #%d %s", scheduleID, message)
+		_ = sc.pg.RecordScheduleHistory(scheduleID, 0, "repeat", false, message)
+		return
+	}
+	fresh, cerr := sc.s.createTaskFromRequest(createTaskReq{
+		Name:        archive.TaskName,
+		Description: archive.TaskDescription,
+		Goal:        archive.TaskGoal,
+	})
+	if cerr != nil {
+		message := fmt.Sprintf("任务 #%d 已归档，按归档记录新建任务失败: %s", id, cerr.Msg)
+		log.Printf("[schedule] 计划 #%d %s", scheduleID, message)
+		_ = sc.pg.RecordScheduleHistory(scheduleID, 0, "repeat", false, message)
+		return
+	}
+	newID, perr := strconv.ParseInt(fresh.ID, 10, 64)
+	if perr != nil {
+		return
+	}
+	message := fmt.Sprintf("任务 #%d 已归档，计划按归档记录重复运行：新建任务 #%d（并发数等设置为默认值）", id, newID)
+	if err := sc.pg.ReplaceTaskScheduleTask(scheduleID, id, newID); err != nil {
+		message += "；绑定更新失败: " + err.Error()
+	}
+	log.Printf("[schedule] 计划 #%d %s", scheduleID, message)
+	_ = sc.pg.RecordScheduleHistory(scheduleID, newID, "repeat", true, message)
 }
 
 func (sc *Scheduler) fireTaskSchedules() {
